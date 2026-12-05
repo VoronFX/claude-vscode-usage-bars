@@ -99,6 +99,10 @@ Mods can't detect whether your editor theme is light or dark, so the bars use VS
 
 The panel draws with native boxes in graphical surfaces (VS Code, Desktop) and falls back to block-character bars in the terminal.
 
+### On a phone
+
+VSCRC, a VS Code remote for Android, shows the panel in its app. It asks Claude Code to render the area above the prompt with a `vscrc` prop, and the mod answers with its state as JSON instead of boxes (`RemoteView` in [types/index.d.ts](types/index.d.ts)). The app draws the sections your layout lists in one column.
+
 ## Install
 
 Requires a Claude Code build with mod support (VS Code extension 2.1.299+, CLI 2.1.287+).

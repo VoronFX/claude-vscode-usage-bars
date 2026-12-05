@@ -41,6 +41,34 @@ export type OrderToken = Section | '|'
 /** Which palette the graphical bars use: the mod can't detect the editor theme, so `/usage-bars theme` sets it. */
 export type Theme = 'dark' | 'light'
 
+/**
+ * One limit as a remote app draws it. `span` is the stretch drawn bright, in percent of the limit; the fill outside it
+ * is faint. `resetsIn` is the countdown as of the render. `isMissing`: the layout places it, but no reading has it yet.
+ */
+export type RemoteLimit = {
+  kind: string
+  label: string
+  percentUsed?: number
+  resetsAt?: string
+  resetsIn?: string
+  span?: { from: number; to: number }
+  isMissing?: true
+}
+
+/**
+ * The panel's state for VSCRC, sent as JSON when it renders AbovePrompt with `props.vscrc` set. `sections` lists the
+ * layout's sections in order, each once. Context segments keep their order: the panel colours them by position.
+ */
+export type RemoteView = {
+  vscrc: 'usage-bars'
+  v: number
+  sections: Section[]
+  limits: RemoteLimit[]
+  context: { percent: number; used: number; max: number; segments: Omit<ContextSegment, 'color'>[] } | null
+  mcp: { name: string; isConnected: boolean; problem?: McpProblem; text: string }[]
+  caffeine: { status: string; text: string }
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'usage-bars': {

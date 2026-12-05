@@ -10,6 +10,8 @@ import type {
   OrderToken,
   PromptMark,
   Reading,
+  RemoteLimit,
+  RemoteView,
   Section,
   Theme,
   WindowStart,
@@ -527,6 +529,18 @@ const fiveHourMark = async ($: EngineInterface): Promise<PromptMark | null> => {
     : null
 }
 
+// What the limit bars show: a window whose reset has passed since the reading is empty now, whatever it last read;
+// the week bar is bright from the current 5h window's start, the 5h bar over this session's last prompt.
+const limitsNow = async ($: EngineInterface, current: Reading | null, now: number) => {
+  const limits: Limit[] = (current?.limits ?? []).map(l => expire(l, now))
+  const weekBefore = weekBeforeWindow(limits, await read($, windowStart), now)
+  const week = limits.find(l => l.kind === 'seven_day')
+  const weekSpan = weekBefore !== undefined && week ? { from: weekBefore, to: week.percentUsed } : undefined
+  const fiveHourSpan = fiveHourPromptSpan(limits, await read($, promptStart), await read($, promptEnd))
+  const spanOf = (kind: string) => (kind === 'seven_day' ? weekSpan : kind === 'five_hour' ? fiveHourSpan : undefined)
+  return { limits, spanOf }
+}
+
 // Where a mark sits on the current 5h bar. One from an earlier window sits at the start: all of this one came after.
 const markPosition = (mark: PromptMark, fiveHour: Limit) =>
   sameReset(mark.fiveHourResetsAt, fiveHour.resetsAt) ? Math.min(mark.percent, fiveHour.percentUsed) : 0
@@ -768,6 +782,66 @@ const layoutProblem = (tokens: readonly OrderToken[]): string | undefined => {
   return undefined
 }
 
+// VSCRC (a VS Code remote for Android) asks for this component with `props.vscrc` set and draws the panel natively on
+// the phone. Box props are validated, so the state goes out as JSON in a single Text. The shape is RemoteView in
+// types/index.d.ts; bump REMOTE_VIEW_VERSION on breaking changes.
+const REMOTE_VIEW_VERSION = 1
+const isRemoteRender = (props: object) => Boolean((props as { vscrc?: unknown }).vscrc)
+
+type RemoteViewInput = {
+  tokens: readonly OrderToken[]
+  limits: readonly Limit[]
+  spanOf: (kind: string) => Span | undefined
+  ctx: ContextReading | null
+  servers: readonly McpServer[]
+  caffeine: Caffeine
+  now: number
+}
+
+// The limits the panel draws: those the layout places, then windows without a section of their own (a spend limit).
+const remoteView = ({ tokens, limits, spanOf, ctx, servers, caffeine, now }: RemoteViewInput): RemoteView => {
+  const sections = [...new Set(tokens.filter(isSection))]
+  const placedKinds = ORDER.filter(kind => {
+    const section = SECTION_OF_KIND[kind]
+    return section !== undefined && sections.includes(section)
+  })
+  const extraKinds = limits.map(l => l.kind).filter(kind => SECTION_OF_KIND[kind] === undefined)
+  const remoteLimits = [...placedKinds, ...extraKinds].map((kind): RemoteLimit => {
+    const label = LABELS[kind] ?? kind
+    const limit = limits.find(l => l.kind === kind)
+    if (!limit) return { kind, label, isMissing: true }
+    const span = spanOf(kind)
+    return {
+      kind,
+      label,
+      percentUsed: limit.percentUsed,
+      ...(limit.resetsAt ? { resetsAt: limit.resetsAt, resetsIn: untilReset(limit.resetsAt, now) } : {}),
+      ...(span ? { span } : {}),
+    }
+  })
+  return {
+    vscrc: 'usage-bars',
+    v: REMOTE_VIEW_VERSION,
+    sections,
+    limits: remoteLimits,
+    context: ctx
+      ? {
+          percent: ctx.percent,
+          used: ctx.used,
+          max: ctx.max,
+          segments: ctx.segments.map(({ name, tokens: segmentTokens, kind }) => ({ name, tokens: segmentTokens, kind })),
+        }
+      : null,
+    mcp: servers.map(server => ({
+      name: displayName(server.name),
+      isConnected: server.isConnected,
+      ...(server.problem ? { problem: server.problem } : {}),
+      text: serverText(server),
+    })),
+    caffeine: { status: caffeine.status, text: caffeineText(caffeine, now) },
+  }
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const result = await next(e)
@@ -878,17 +952,23 @@ export const register: Register = on => {
     const current = await read($, reading)
     const servers = await read($, mcp)
     const ctx = await read($, context)
-    if (e.props.hasSurvey || (!current && servers.length === 0 && !ctx)) {
+    const isRemote = isRemoteRender(e.props)
+    if (!isRemote && (e.props.hasSurvey || (!current && servers.length === 0 && !ctx))) {
       return next(e)
     }
     const savedOrder = await read($, order)
     // A layout saved before spans existed may break their rules (a section written twice apart); draw the default.
     const tokens: OrderToken[] = savedOrder.length > 0 && !layoutProblem(savedOrder) ? savedOrder : DEFAULT_LAYOUT
 
-    const palette = PALETTES[await readTheme($)]
     const now = await $.clock.now()
     const caffeine = await readCaffeine($)
+    const { limits, spanOf } = await limitsNow($, current, now)
     const { Box, Text } = $.ui.resolve(e)
+    if (isRemote) {
+      return <Text>{JSON.stringify(remoteView({ tokens, limits, spanOf, ctx, servers, caffeine, now }))}</Text>
+    }
+
+    const palette = PALETTES[await readTheme($)]
     const isTerminal = e.surface === 'terminal'
 
     // Cells line labels, bars and figures up down each column. A minimum, not a fixed width: the panel's proportional
@@ -1068,16 +1148,9 @@ export const register: Register = on => {
     // What each section draws, given its column's label width and the rows its cell spans; a section with nothing to
     // show (no context yet, no MCP servers) has none and its cells stay empty.
     type Block = { label: string; draw: (labelCells: number, rows: number) => RenderChildren }
-    // A window whose reset has passed since the reading is empty now, whatever it last read.
-    const limits: Limit[] = (current?.limits ?? []).map(l => expire(l, now))
-    const weekBefore = weekBeforeWindow(limits, await read($, windowStart), now)
-    const week = limits.find(l => l.kind === 'seven_day')
-    const weekSpan = weekBefore !== undefined && week ? { from: weekBefore, to: week.percentUsed } : undefined
-    const fiveHourSpan = fiveHourPromptSpan(limits, await read($, promptStart), await read($, promptEnd))
     const limitBlock = (kind: string): Block => {
       const limit: LimitView = limits.find(l => l.kind === kind) ?? { kind, percentUsed: 0, isMissing: true }
-      const span = kind === 'seven_day' ? weekSpan : kind === 'five_hour' ? fiveHourSpan : undefined
-      return { label: LABELS[kind] ?? kind, draw: labelCells => limitRow(limit, labelCells, span) }
+      return { label: LABELS[kind] ?? kind, draw: labelCells => limitRow(limit, labelCells, spanOf(kind)) }
     }
     const blockOf = (section: Section): Block | null => {
       switch (section) {
