@@ -13,10 +13,10 @@ const SEED: Record<string, unknown> = {
   mcp: [{ name: 'cw', tools: 3, isConnected: true }],
   context: {
     segments: [
-      { name: 'System prompt', tokens: 20000, color: 'promptBorder', kind: 'used' },
-      { name: 'Messages', tokens: 64000, color: 'purple_FOR_SUBAGENTS_ONLY', kind: 'used' },
-      { name: 'Free space', tokens: 83000, color: 'inactive', kind: 'free' },
-      { name: 'Autocompact buffer', tokens: 33000, color: 'inactive', kind: 'buffer' },
+      { id: 'system_prompt', name: 'System prompt', tokens: 20000, color: 'promptBorder', kind: 'used' },
+      { id: 'messages', name: 'Messages', tokens: 64000, color: 'purple_FOR_SUBAGENTS_ONLY', kind: 'used' },
+      { id: 'free_space', name: 'Free space', tokens: 83000, color: 'inactive', kind: 'free' },
+      { id: 'autocompact_buffer', name: 'Autocompact buffer', tokens: 33000, color: 'inactive', kind: 'buffer' },
     ],
     used: 84000,
     max: 200000,
@@ -192,11 +192,11 @@ test('/usage-bars changes and reports the layout', async ($, on) => {
   const run = async (args: string) => (await $.command.run({ command: 'usage-bars', args } as never)).text ?? ''
 
   expect(await run('layout')).toBe(
-    'Layout: 5h week mcp | context categories categories (default). Not shown: fable, caffeine. Theme: dark. Run "/usage-bars help" for how to change it.',
+    'Layout: 5h week mcp | context categories categories (default). Not shown: fable, caffeine. Theme: dark. Context bar: single. Fading: on. Run "/usage-bars help" for how to change it.',
   )
 
   expect(await run('layout week 5h|context categories categories | mcp')).toBe(
-    'Layout: week 5h | context categories categories | mcp. Not shown: fable, caffeine. Theme: dark. Run "/usage-bars help" for how to change it.',
+    'Layout: week 5h | context categories categories | mcp. Not shown: fable, caffeine. Theme: dark. Context bar: single. Fading: on. Run "/usage-bars help" for how to change it.',
   )
   expect(store.get('order')).toEqual(['week', '5h', '|', 'context', 'categories', 'categories', '|', 'mcp'])
   expect(await run('layout reset')).toContain('(default).')
@@ -680,8 +680,113 @@ test('a VSCRC render answers with the panel state as JSON', async ($, on) => {
   expect(view.limits[0]).toMatchObject({ label: '5h', percentUsed: 40, resetsAt: '2030-01-01T00:00:00Z', span: { from: 0, to: 0 } })
   expect(view.limits[1]).toEqual({ kind: 'seven_day_overage_included', label: 'Fable', isMissing: true })
   expect(view.context).toMatchObject({ percent: 42, used: 84000, max: 200000 })
-  expect(view.context.segments[1]).toEqual({ name: 'Messages', tokens: 64000, kind: 'used' })
+  expect(view.context.segments[1]).toEqual({ id: 'messages', name: 'Messages', tokens: 64000, kind: 'used' })
+  // Single colour by default; before the session's first prompt none of the context is bright.
+  expect([view.contextColors, view.context.span]).toEqual(['single', { from: 0, to: 0 }])
   expect(view.mcp).toEqual([{ name: 'cw', isConnected: true, text: 'cw' }])
   expect(view.caffeine).toEqual({ status: 'off', text: 'off' })
   await ui.unmount()
+})
+
+const CONTEXT_ONLY: Record<string, unknown> = { ...SEED, order: ['context', 'categories'] }
+const backgrounds = async (ui: Awaited<ReturnType<typeof mount>>) =>
+  (await ui.findAll({ type: 'Box' })).map(box => box.props.backgroundColor).filter(Boolean)
+
+test('the context bar is one colour by default, what the last prompt added bright', async ($, on) => {
+  backend(on, { ...CONTEXT_ONLY, contextStart: 40000 })
+  const ui = await mount($, 'vscode')
+  const before = await ui.find({ key: 'before' })
+  const added = await ui.find({ key: 'fill' })
+  expect([before?.props.width, before?.props.backgroundColor]).toEqual(['20%', '#0e70c080'])
+  expect([added?.props.width, added?.props.backgroundColor]).toEqual(['22%', '#0e70c0'])
+  expect(await ui.find({ key: 'seg-0' })).toBe(undefined)
+  // The legend keeps the fixed category colours.
+  expect(await backgrounds(ui)).not.toContain('#3794ff')
+  await ui.unmount()
+})
+
+test('the single-colour context bar turns orange from 80%', async ($, on) => {
+  const full = { ...(SEED.context as object), used: 170000, percent: 85 }
+  backend(on, { ...CONTEXT_ONLY, context: full, contextStart: 160000 })
+  const ui = await mount($, 'vscode')
+  expect((await ui.find({ key: 'fill' }))?.props.backgroundColor).toBe('#d97757')
+  expect((await ui.find({ key: 'before' }))?.props.backgroundColor).toBe('#d9775780')
+  await ui.unmount()
+})
+
+test('the terminal context bar dims what came before the last prompt', async ($, on) => {
+  backend(on, { ...CONTEXT_ONLY, contextStart: 40000 })
+  const ui = await mount($, 'terminal')
+  // 20% and 42% of 20 cells: 4 cells before the prompt, 4 added by it.
+  const dim = (await ui.findAll({ type: 'Text' })).filter(t => t.props.dimColor && t.text === '████')
+  expect(dim.length).toBe(1)
+  await ui.unmount()
+})
+
+for (const [mode, messages, systemPrompt] of [
+  ['category', '#0e70c0', '#d18616'],
+  ['dialog', '#3794ff', '#d18616'],
+] as const) {
+  test(`the ${mode} context bar colours each category`, async ($, on) => {
+    backend(on, { ...CONTEXT_ONLY, contextColors: mode })
+    const ui = await mount($, 'vscode')
+    expect((await ui.find({ key: 'seg-0' }))?.props.backgroundColor).toBe(systemPrompt)
+    expect((await ui.find({ key: 'seg-1' }))?.props.backgroundColor).toBe(messages)
+    expect(await ui.find({ key: 'fill' })).toBe(undefined)
+    await ui.unmount()
+  })
+}
+
+test('/usage-bars context and fade switch the bars', async ($, on) => {
+  const { store } = backend(on, { ...IN_WINDOW, order: ['5h', 'context'], promptStart: { fiveHourResetsAt: FIVE_HOUR_RESET, percent: 30 } })
+  const run = async (args: string) => (await $.command.run({ command: 'usage-bars', args } as never)).text ?? ''
+
+  expect(await run('context category')).toContain('Context bar: category.')
+  expect(store.get('contextColors')).toBe('category')
+  expect(await run('context rainbow')).toContain('Writing a layout')
+
+  expect(await run('fade off')).toContain('Fading: off.')
+  expect(store.get('fade')).toBe(false)
+  await run('context single')
+  const ui = await mount($, 'vscode')
+  // Neither the 5h bar nor the context bar draws a faint part: each is one bright fill.
+  expect((await ui.findAll({ type: 'Box' })).filter(box => box.props.key === 'before' || box.props.key === 'after').length).toBe(0)
+  const fills = (await ui.findAll({ type: 'Box' })).filter(box => box.props.key === 'fill').map(box => box.props.width)
+  expect(fills).toEqual(['40%', '42%'])
+  await ui.unmount()
+  expect(await run('fade on')).toContain('Fading: on.')
+})
+
+const breakdown = (messages: number) => ({
+  categories: [
+    { id: 'system_prompt', name: 'System prompt', tokens: 20000, color: 'promptBorder', isDeferred: false, kind: 'used' },
+    { id: 'messages', name: 'Messages', tokens: messages, color: 'purple_FOR_SUBAGENTS_ONLY', isDeferred: false, kind: 'used' },
+  ],
+  totalTokens: 20000 + messages,
+  rawMaxTokens: 200000,
+  percentage: Math.round(((20000 + messages) / 200000) * 100),
+})
+
+test('a typed prompt marks where the context stood', async ($, on) => {
+  const { state } = backend(on, IN_WINDOW)
+  on('turn.start', (_, e) => ({ turnId: (e as { turnId: string }).turnId }))
+  on('tool.list', () => ({ value: [] }))
+  on('session.id', () => ({ value: 'session-1' }))
+  on('agent.list', () => ({ value: [] }))
+  await $.turn.start({ text: 'go', turnId: 't1' } as never)
+  expect(state.get('contextStart')).toBe(84000)
+})
+
+test('a compaction refreshes the context and moves the prompt’s start down to it', async ($, on) => {
+  const { state, store } = backend(on, { ...CONTEXT_ONLY, contextStart: 60000 })
+  const summary = [{ role: 'user', text: 'summary', toolUses: [] }]
+  on('session.compact', () => ({ messages: summary as never }))
+  on('clock.after', () => ({ value: undefined }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200000, breakdown: breakdown(5000) as never }, rateLimits: [] } }))
+  on('session.id', () => ({ value: 'session-1' }))
+  await $.session.compact({ trigger: 'manual', messages: summary } as never)
+  await sleep(50)
+  expect((state.get('context') as { used: number }).used).toBe(25000)
+  expect(state.get('contextStart')).toBe(25000)
+  expect((store.get('promptMarks') as Record<string, { contextStart: number }>)['session-1']?.contextStart).toBe(25000)
 })

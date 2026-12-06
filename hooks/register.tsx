@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren, SessionRateLimit } from 'claude-code'
 
 import type {
+  ContextColors,
   ContextReading,
   ContextSegment,
   Limit,
@@ -26,19 +27,31 @@ const notificationTurn = atom({ plugin: 'usage-bars', key: 'notificationTurn' } 
 const mcp = atom({ plugin: 'usage-bars', key: 'mcp' } as const, [])
 const mcpListed = atom({ plugin: 'usage-bars', key: 'mcpListed' } as const, [])
 const context = atom({ plugin: 'usage-bars', key: 'context' } as const, null)
+const contextStart = atom({ plugin: 'usage-bars', key: 'contextStart' } as const, null)
 const order = atom({ plugin: 'usage-bars', key: 'order' } as const, [])
 const theme = atom({ plugin: 'usage-bars', key: 'theme' } as const, 'dark')
+const contextColors = atom({ plugin: 'usage-bars', key: 'contextColors' } as const, 'single')
+const fade = atom({ plugin: 'usage-bars', key: 'fade' } as const, true)
 
-// The layout lives in the shared store so it survives restarts and reaches every open session within SYNC_MS.
+// The settings live in the shared store so they survive restarts and reach every open session within SYNC_MS.
 const ORDER_KEY = 'order'
 const THEME_KEY = 'theme'
+const CONTEXT_COLORS_KEY = 'contextColors'
+const FADE_KEY = 'fade'
 const THEMES: Theme[] = ['dark', 'light']
+const CONTEXT_COLORS: ContextColors[] = ['single', 'category', 'dialog']
 const isTheme = (value: unknown): value is Theme => THEMES.includes(value as Theme)
-// State from a version without themes, or never set, reads as the default.
+const isContextColors = (value: unknown): value is ContextColors => CONTEXT_COLORS.includes(value as ContextColors)
+// State from a version without the setting, or never set, reads as the default.
 const readTheme = async ($: EngineInterface): Promise<Theme> => {
   const value = await read($, theme)
   return isTheme(value) ? value : 'dark'
 }
+const readContextColors = async ($: EngineInterface): Promise<ContextColors> => {
+  const value = await read($, contextColors)
+  return isContextColors(value) ? value : 'single'
+}
+const readFade = async ($: EngineInterface) => (await read($, fade)) !== false
 const SECTIONS: Section[] = ['5h', 'week', 'fable', 'context', 'categories', 'mcp', 'caffeine']
 // What an empty `order` draws.
 const DEFAULT_LAYOUT: OrderToken[] = ['5h', 'week', 'mcp', '|', 'context', 'categories', 'categories']
@@ -54,12 +67,22 @@ const loadSettings = async ($: EngineInterface) => {
   }
   const savedTheme = await $.store.get(THEME_KEY)
   if (isTheme(savedTheme)) await update($, theme, current => (current === savedTheme ? current : savedTheme))
+  const savedColors = await $.store.get(CONTEXT_COLORS_KEY)
+  if (isContextColors(savedColors)) await update($, contextColors, current => (current === savedColors ? current : savedColors))
+  const savedFade = await $.store.get(FADE_KEY)
+  if (typeof savedFade === 'boolean') await update($, fade, current => (current === savedFade ? current : savedFade))
 }
 
 const HELP = `/usage-bars layout              show the current layout
 /usage-bars layout <words>…     set the layout
 /usage-bars layout reset        go back to the default layout
 /usage-bars theme light|dark    colours for a light or dark editor theme
+/usage-bars context single|category|dialog
+                                how the context bar is coloured (default single):
+                                  single    one colour, as the limit bars
+                                  category  a fixed colour per category, messages blue
+                                  dialog    by position, as the /context dialog does
+/usage-bars fade on|off         draw the fill outside a bar's span faint (default on)
 /usage-bars refresh             re-read MCP servers, context and usage limits now
 
 Writing a layout
@@ -73,7 +96,8 @@ Sections
   week         weekly limit, with the time until it resets; the part used
                before the current 5h window is drawn fainter
   fable        Fable limit ("—" until Claude Code reports it)
-  context      context window bar, coloured by category as in /context
+  context      context window bar; in single colour only what your last prompt
+               added is bright
   categories   context categories, largest first; more rows show more of them
   mcp          MCP servers, connected or not
   caffeine     the cache-caffeine plugin: on or off, next poke or pause on the VoronFX fork (switch it with /caffeine)
@@ -98,32 +122,54 @@ Examples
     Context
     categories`
 
-const describeSettings = (orderNow: readonly OrderToken[], themeNow: Theme) => {
-  const effective = orderNow.length > 0 ? orderNow : DEFAULT_LAYOUT
+type Settings = { order: readonly OrderToken[]; theme: Theme; contextColors: ContextColors; fade: boolean }
+const readSettings = async ($: EngineInterface): Promise<Settings> => ({
+  order: await read($, order),
+  theme: await readTheme($),
+  contextColors: await readContextColors($),
+  fade: await readFade($),
+})
+
+const describeSettings = (settings: Settings) => {
+  const effective = settings.order.length > 0 ? settings.order : DEFAULT_LAYOUT
   const notInLayout = SECTIONS.filter(s => !effective.includes(s))
   return [
-    `Layout: ${effective.join(' ')}${orderNow.length > 0 ? '' : ' (default)'}.`,
+    `Layout: ${effective.join(' ')}${settings.order.length > 0 ? '' : ' (default)'}.`,
     ...(notInLayout.length > 0 ? [`Not shown: ${notInLayout.join(', ')}.`] : []),
-    `Theme: ${themeNow}.`,
+    `Theme: ${settings.theme}.`,
+    `Context bar: ${settings.contextColors}.`,
+    `Fading: ${settings.fade ? 'on' : 'off'}.`,
     'Run "/usage-bars help" for how to change it.',
   ].join(' ')
 }
 
+const ON_OFF: Record<string, boolean> = { on: true, off: false }
+
 const runCommand = async ($: EngineInterface, args: string) => {
   const [verb, ...rest] = args.replace(/\|/g, ' | ').trim().toLowerCase().split(/\s+/).filter(Boolean)
-  const current: OrderToken[] = await read($, order)
-  const themeNow = await readTheme($)
+  const settings = await readSettings($)
+  const [word] = rest
 
   if (verb === undefined) return HELP
   if (verb === 'refresh' && rest.length === 0) return refreshAll($)
-  if (verb === 'theme' && rest.length === 1 && isTheme(rest[0])) {
-    const nextTheme = rest[0]
-    await update($, theme, () => nextTheme)
-    await $.store.set(THEME_KEY, nextTheme)
-    return describeSettings(current, nextTheme)
+  if (verb === 'theme' && rest.length === 1 && isTheme(word)) {
+    await update($, theme, () => word)
+    await $.store.set(THEME_KEY, word)
+    return describeSettings({ ...settings, theme: word })
+  }
+  if (verb === 'context' && rest.length === 1 && isContextColors(word)) {
+    await update($, contextColors, () => word)
+    await $.store.set(CONTEXT_COLORS_KEY, word)
+    return describeSettings({ ...settings, contextColors: word })
+  }
+  const isOn = word === undefined ? undefined : ON_OFF[word]
+  if (verb === 'fade' && rest.length === 1 && isOn !== undefined) {
+    await update($, fade, () => isOn)
+    await $.store.set(FADE_KEY, isOn)
+    return describeSettings({ ...settings, fade: isOn })
   }
   if (verb !== 'layout') return HELP
-  if (rest.length === 0) return describeSettings(current, themeNow)
+  if (rest.length === 0) return describeSettings(settings)
 
   let next: OrderToken[]
   if (rest.length === 1 && rest[0] === 'reset') {
@@ -140,17 +186,27 @@ const runCommand = async ($: EngineInterface, args: string) => {
 
   await update($, order, () => next)
   await $.store.set(ORDER_KEY, next)
-  return describeSettings(next, themeNow)
+  return describeSettings({ ...settings, order: next })
 }
 
 // 'summary' estimates locally from the last response; 'full' would send a token-count request per tool and memory
 // file on every turn, as /context does.
+const isSameSegment = (a: ContextSegment, b: ContextSegment | undefined) =>
+  b !== undefined && a.id === b.id && a.name === b.name && a.tokens === b.tokens && a.color === b.color && a.kind === b.kind
+const isSameContext = (a: ContextReading, b: ContextReading | null) =>
+  b !== null &&
+  a.used === b.used &&
+  a.max === b.max &&
+  a.percent === b.percent &&
+  a.segments.length === b.segments.length &&
+  a.segments.every((s, i) => isSameSegment(s, b.segments[i]))
+
 const refreshContext = async ($: EngineInterface) => {
   const window = (await $.session.usage({ breakdown: 'summary' })).context.breakdown
   if (!window) return
   const segments: ContextSegment[] = []
-  for (const { name, tokens, color, kind } of window.categories) {
-    if (kind !== 'deferred' && tokens > 0) segments.push({ name, tokens, color, kind })
+  for (const { id, name, tokens, color, kind } of window.categories) {
+    if (kind !== 'deferred' && tokens > 0) segments.push({ ...(id ? { id } : {}), name, tokens, color, kind })
   }
   const fresh: ContextReading = {
     segments,
@@ -158,7 +214,14 @@ const refreshContext = async ($: EngineInterface) => {
     max: window.rawMaxTokens,
     percent: window.percentage,
   }
-  await update($, context, () => fresh)
+  await update($, context, current => (isSameContext(fresh, current) ? current : fresh))
+  // Within a prompt the context only grows; it shrinks when compacted (or cleared, or rewound), and what the prompt
+  // adds from then on is counted from there.
+  const start = await read($, contextStart)
+  if (start !== null && fresh.used < start) {
+    await update($, contextStart, () => fresh.used)
+    await savePromptMarks($)
+  }
 }
 
 const compactTokens = (n: number) =>
@@ -249,8 +312,8 @@ const ORDER = ['five_hour', 'seven_day', FABLE_KIND, 'spend_limit']
 // Limits without a section (a gateway's spend limit) are always shown.
 const SECTION_OF_KIND: Record<string, Section> = { five_hour: '5h', seven_day: 'week', [FABLE_KIND]: 'fable' }
 
-const barCells = (percent: number) => Math.max(0, Math.min(CELLS, Math.round((percent / 100) * CELLS)))
-const bar = (percent: number, span?: Span) => {
+const bar = (percent: number, span: Span | undefined, width: number) => {
+  const barCells = (p: number) => Math.max(0, Math.min(width, Math.round((p / 100) * width)))
   const filled = barCells(percent)
   const from = span ? Math.min(filled, barCells(span.from)) : 0
   const to = span ? Math.min(filled, Math.max(from, barCells(span.to))) : filled
@@ -258,7 +321,7 @@ const bar = (percent: number, span?: Span) => {
     before: '█'.repeat(from),
     span: '█'.repeat(to - from),
     after: '█'.repeat(filled - to),
-    empty: '░'.repeat(CELLS - filled),
+    empty: '░'.repeat(width - filled),
   }
 }
 
@@ -266,23 +329,57 @@ const bar = (percent: number, span?: Span) => {
 // position among them with the webview's chart palette (--app-chart-1..8), Free space's slot included though it
 // isn't drawn. A mod's Box can't use CSS variables (they drew transparent), and the mod API doesn't say whether the
 // editor theme is light or dark, so each palette holds Dark+'s or Light+'s values and /usage-bars theme picks one.
-type Palette = { chart: string[]; track: string; fill: string; fillHigh: string }
+// `categories` is the category colour mode's: the same chart colours, fixed to the engine's category ids, with
+// messages, the largest category in a long conversation, in the limit bars' blue; `other` is for a buffer or a
+// category this table doesn't know.
+type Palette = {
+  chart: string[]
+  categories: Record<string, string>
+  other: string
+  track: string
+  fill: string
+  fillHigh: string
+}
 const PALETTES: Record<Theme, Palette> = {
   dark: {
     chart: ['#d18616', '#3794ff', '#89d185', '#cca700', '#b180d7', '#f14c4c', '#11a8cd', '#cccccc'],
+    categories: {
+      system_prompt: '#d18616',
+      system_tools: '#89d185',
+      mcp_tools: '#11a8cd',
+      mcp_instructions: '#11a8cd',
+      custom_agents: '#f14c4c',
+      memory_files: '#cca700',
+      skills: '#b180d7',
+      messages: '#0e70c0',
+    },
+    other: '#cccccc',
     track: '#7f7f7f66', // --vscode-widget-border fallback
     fill: '#0e70c0', // --vscode-progressBar-background
     fillHigh: '#d97757', // --app-claude-orange
   },
   light: {
     chart: ['#d18616', '#1a85ff', '#388a34', '#bf8803', '#652d90', '#e51400', '#0598bc', '#616161'],
+    categories: {
+      system_prompt: '#d18616',
+      system_tools: '#388a34',
+      mcp_tools: '#0598bc',
+      mcp_instructions: '#0598bc',
+      custom_agents: '#e51400',
+      memory_files: '#bf8803',
+      skills: '#652d90',
+      messages: '#0e70c0',
+    },
+    other: '#616161',
     track: '#cecece', // Light+ --vscode-input-border
     fill: '#0e70c0',
     fillHigh: '#d97757',
   },
 }
-const segmentFill = (palette: Palette, segment: ContextSegment, index: number) =>
+const dialogFill = (palette: Palette, segment: ContextSegment, index: number) =>
   segment.kind === 'free' ? palette.track : (palette.chart[index % palette.chart.length] ?? palette.track)
+const categoryFill = (palette: Palette, segment: ContextSegment) =>
+  segment.kind === 'free' ? palette.track : ((segment.id && palette.categories[segment.id]) ?? palette.other)
 
 const CONTEXT_CELLS = 20
 // The cells every bar row shares, so bars in one column start and end at the same place. Cells count monospace
@@ -299,13 +396,13 @@ const DETAIL_CELLS = 7
 const CELL_CHAR: Record<ContextSegment['kind'], string> = { used: '█', buffer: '▒', free: '░' }
 
 // Cumulative rounding so the cells always add up to CONTEXT_CELLS and a small row is never rounded away twice.
-const contextCells = (ctx: ContextReading) => {
+const contextCells = (ctx: ContextReading, colorOf: (segment: ContextSegment, index: number) => string) => {
   const cells: { color: string; kind: ContextSegment['kind'] }[] = []
   let tokensSoFar = 0
-  for (const segment of ctx.segments) {
+  for (const [index, segment] of ctx.segments.entries()) {
     tokensSoFar += segment.tokens
     const end = Math.min(CONTEXT_CELLS, Math.round((tokensSoFar / ctx.max) * CONTEXT_CELLS))
-    while (cells.length < end) cells.push({ color: segment.color, kind: segment.kind })
+    while (cells.length < end) cells.push({ color: colorOf(segment, index), kind: segment.kind })
   }
   while (cells.length < CONTEXT_CELLS) cells.push({ color: 'inactive', kind: 'free' })
   return cells
@@ -539,8 +636,9 @@ const fiveHourMark = async ($: EngineInterface): Promise<PromptMark | null> => {
 
 // What the limit bars show: a window whose reset has passed since the reading is empty now, whatever it last read;
 // the week bar is bright from the current 5h window's start, the 5h bar over this session's last prompt.
-const limitsNow = async ($: EngineInterface, current: Reading | null, now: number) => {
+const limitsNow = async ($: EngineInterface, current: Reading | null, now: number, isFading: boolean) => {
   const limits: Limit[] = (current?.limits ?? []).map(l => expire(l, now))
+  if (!isFading) return { limits, spanOf: (_kind: string): Span | undefined => undefined }
   const weekBefore = weekBeforeWindow(limits, await read($, windowStart), now)
   const week = limits.find(l => l.kind === 'seven_day')
   const weekSpan = weekBefore !== undefined && week ? { from: weekBefore, to: week.percentUsed } : undefined
@@ -566,11 +664,18 @@ const fiveHourPromptSpan = (limits: readonly Limit[], start: PromptMark | null, 
   return { from, to: end ? Math.max(from, markPosition(end, fiveHour)) : fiveHour.percentUsed }
 }
 
+// What this session's last prompt added to the context. The context is the session's own, so no one adds to it after
+// the prompt ends. Before the first prompt none of it is the prompt's.
+const contextPromptSpan = (ctx: ContextReading, start: number | null): Span => {
+  if (start === null || ctx.max <= 0) return { from: 0, to: 0 }
+  return { from: Math.min(ctx.percent, (start / ctx.max) * 100), to: ctx.percent }
+}
+
 // The marks are kept in the store too, under the session's id: $.state came back empty after /reload-plugins, and a
 // resumed session runs in a new process. A mark older than a 5h window sits at 0 on any current bar, so it's dropped.
 const PROMPT_MARKS_KEY = 'promptMarks'
 const MARKS_KEPT_MS = 6 * 60 * MINUTE_MS
-type SavedMarks = { start: PromptMark | null; end: PromptMark | null; at: number }
+type SavedMarks = { start: PromptMark | null; end: PromptMark | null; contextStart?: number | null; at: number }
 
 const isMarkOrNull = (value: unknown): value is PromptMark | null =>
   value === null || (typeof value === 'object' && typeof (value as PromptMark).percent === 'number')
@@ -585,12 +690,22 @@ const savedMarksOf = (stored: unknown): [string, SavedMarks][] =>
     ? Object.entries(stored).filter((entry): entry is [string, SavedMarks] => isSavedMarks(entry[1]))
     : []
 
+const savePromptMarks = async ($: EngineInterface) => {
+  const now = await $.clock.now()
+  const marks: SavedMarks = {
+    start: await read($, promptStart),
+    end: await read($, promptEnd),
+    contextStart: await read($, contextStart),
+    at: now,
+  }
+  const kept = savedMarksOf(await $.store.get(PROMPT_MARKS_KEY)).filter(([, saved]) => now - saved.at < MARKS_KEPT_MS)
+  await $.store.set(PROMPT_MARKS_KEY, { ...Object.fromEntries(kept), [await $.session.id()]: marks })
+}
+
 const setPromptMarks = async ($: EngineInterface, start: PromptMark | null, end: PromptMark | null) => {
   await update($, promptStart, () => start)
   await update($, promptEnd, () => end)
-  const now = await $.clock.now()
-  const kept = savedMarksOf(await $.store.get(PROMPT_MARKS_KEY)).filter(([, marks]) => now - marks.at < MARKS_KEPT_MS)
-  await $.store.set(PROMPT_MARKS_KEY, { ...Object.fromEntries(kept), [await $.session.id()]: { start, end, at: now } })
+  await savePromptMarks($)
 }
 
 // Whether any of the session's agents is still at work, leaving out the one whose turn just ended. An idle teammate
@@ -607,6 +722,7 @@ const restorePromptMarks = async ($: EngineInterface) => {
   if (!saved) return
   await update($, promptStart, () => saved.start)
   await update($, promptEnd, () => saved.end)
+  await update($, contextStart, () => (typeof saved.contextStart === 'number' ? saved.contextStart : null))
 }
 
 const saveReading = async ($: EngineInterface, measured: Reading) => {
@@ -801,13 +917,15 @@ type RemoteViewInput = {
   limits: readonly Limit[]
   spanOf: (kind: string) => Span | undefined
   ctx: ContextReading | null
+  contextColors: ContextColors
+  contextSpan: Span | undefined
   servers: readonly McpServer[]
   caffeine: Caffeine
   now: number
 }
 
 // The limits the panel draws: those the layout places, then windows without a section of their own (a spend limit).
-const remoteView = ({ tokens, limits, spanOf, ctx, servers, caffeine, now }: RemoteViewInput): RemoteView => {
+const remoteView = ({ tokens, limits, spanOf, ctx, contextColors, contextSpan, servers, caffeine, now }: RemoteViewInput): RemoteView => {
   const sections = [...new Set(tokens.filter(isSection))]
   const placedKinds = ORDER.filter(kind => {
     const section = SECTION_OF_KIND[kind]
@@ -832,12 +950,19 @@ const remoteView = ({ tokens, limits, spanOf, ctx, servers, caffeine, now }: Rem
     v: REMOTE_VIEW_VERSION,
     sections,
     limits: remoteLimits,
+    contextColors,
     context: ctx
       ? {
           percent: ctx.percent,
           used: ctx.used,
           max: ctx.max,
-          segments: ctx.segments.map(({ name, tokens: segmentTokens, kind }) => ({ name, tokens: segmentTokens, kind })),
+          ...(contextSpan ? { span: contextSpan } : {}),
+          segments: ctx.segments.map(({ id, name, tokens: segmentTokens, kind }) => ({
+            ...(id ? { id } : {}),
+            name,
+            tokens: segmentTokens,
+            kind,
+          })),
         }
       : null,
     mcp: servers.map(server => ({
@@ -869,10 +994,12 @@ export const register: Register = on => {
     if (rateLimits.length > 0 && !(await read($, reading))) {
       await saveReading($, { limits: toLimits(rateLimits), at: 0 })
     }
+    // Context too: a compaction, /clear or a rewind changes it with no response to measure.
     $.clock.every(SYNC_MS, async () => {
       await syncFromStore($)
       await refreshIfStale($)
       await refreshMcp($, { probe: true })
+      await refreshContext($)
     })
     // Not awaited here: the request would hold up the session's start, and so would asking after a server still dialing.
     $.clock.after(0, () => refreshIfStale($))
@@ -891,6 +1018,16 @@ export const register: Register = on => {
 
     const result = await next(e)
     if (e.changed.includes('context')) await refreshContext($)
+    return result
+  })
+
+  // A compaction raises no `session.measure` until the next response. The conversation is swapped once the hooks
+  // return, so the refresh waits for that.
+  on('session.compact', async ($, e, next) => {
+    const result = await next(e)
+    if (e.trigger !== 'precompute' && e.agentId === undefined && !result.skip) {
+      $.clock.after(0, () => refreshContext($))
+    }
     return result
   })
 
@@ -927,7 +1064,12 @@ export const register: Register = on => {
       const current = await read($, promptStart)
       const isNotification = (await read($, notificationTurn)) === true
       const isLastStillWorking = current !== null && ((await read($, promptEndPending)) === true || (await isAgentWorking($)))
-      const start = e.text !== '' && !isNotification && !isLastStillWorking ? await fiveHourMark($) : current
+      const isNewPrompt = e.text !== '' && !isNotification && !isLastStillWorking
+      const start = isNewPrompt ? await fiveHourMark($) : current
+      if (isNewPrompt) {
+        const used = (await read($, context))?.used ?? null
+        await update($, contextStart, () => used)
+      }
       await update($, notificationTurn, () => false)
       await update($, promptEndPending, () => false)
       await setPromptMarks($, start, null)
@@ -970,10 +1112,14 @@ export const register: Register = on => {
 
     const now = await $.clock.now()
     const caffeine = await readCaffeine($)
-    const { limits, spanOf } = await limitsNow($, current, now)
+    const isFading = await readFade($)
+    const colorMode = await readContextColors($)
+    const { limits, spanOf } = await limitsNow($, current, now, isFading)
+    const contextSpan = ctx && isFading && colorMode === 'single' ? contextPromptSpan(ctx, await read($, contextStart)) : undefined
     const { Box, Text } = $.ui.resolve(e)
     if (isRemote) {
-      return <Text>{JSON.stringify(remoteView({ tokens, limits, spanOf, ctx, servers, caffeine, now }))}</Text>
+      const view = remoteView({ tokens, limits, spanOf, ctx, contextColors: colorMode, contextSpan, servers, caffeine, now })
+      return <Text>{JSON.stringify(view)}</Text>
     }
 
     const palette = PALETTES[await readTheme($)]
@@ -1006,8 +1152,34 @@ export const register: Register = on => {
       </Box>
     )
 
-    // `span`: the stretch drawn bright (the current 5h window for the week, the last prompt for the 5h window); the
-    // fill before and after it is drawn faint. Without one the whole fill is bright.
+    // `span`: the stretch drawn bright (the current 5h window for the week, the last prompt for the 5h window and the
+    // context); the fill before and after it is drawn faint. Without one the whole fill is bright.
+    const spanBar = (percentUsed: number, span: Span | undefined, terminalCells: number) => {
+      if (isTerminal) {
+        const color = colorFor(percentUsed)
+        const cells = bar(percentUsed, span, terminalCells)
+        return (
+          <Text color={color}>
+            <Text color={color} dimColor>{cells.before}</Text>
+            {cells.span}
+            <Text color={color} dimColor>{cells.after}</Text>
+            {cells.empty}
+          </Text>
+        )
+      }
+      const filled = Math.max(0, Math.min(100, Math.round(percentUsed)))
+      const from = span ? Math.max(0, Math.min(filled, Math.round(span.from))) : 0
+      const to = span ? Math.max(from, Math.min(filled, Math.round(span.to))) : filled
+      const fill = filled >= HIGH_AT ? palette.fillHigh : palette.fill
+      const faint = `${fill}${FAINT_ALPHA}`
+      return track([
+        from > 0 ? <Box key="before" width={`${from}%`} height="100%" backgroundColor={faint} /> : null,
+        to > from ? <Box key="fill" width={`${to - from}%`} height="100%" backgroundColor={fill} /> : null,
+        filled > to ? <Box key="after" width={`${filled - to}%`} height="100%" backgroundColor={faint} /> : null,
+        <Box key="rest" flexGrow={1} height="100%" backgroundColor={palette.track} />,
+      ])
+    }
+
     const limitRow = (limit: LimitView, labelCells: number, span?: Span) => {
       const label = cell(labelCells, LABELS[limit.kind] ?? limit.kind, true)
       if (limit.isMissing) {
@@ -1022,61 +1194,55 @@ export const register: Register = on => {
       }
       // The dialog floors the percentage; match it so both show the same number.
       const percent = `${Math.floor(limit.percentUsed)}%`
-      const filled = Math.max(0, Math.min(100, Math.round(limit.percentUsed)))
-      const from = span ? Math.max(0, Math.min(filled, Math.round(span.from))) : 0
-      const to = span ? Math.max(from, Math.min(filled, Math.round(span.to))) : filled
-      const fill = filled >= HIGH_AT ? palette.fillHigh : palette.fill
-      const faint = `${fill}${FAINT_ALPHA}`
-      const color = colorFor(limit.percentUsed)
-      const cells = bar(limit.percentUsed, span)
       return (
         <Box key={limit.kind} flexDirection="row" flexWrap="nowrap" gap={1} alignItems="center">
           {label}
-          {isTerminal ? (
-            <Text color={color}>
-              <Text color={color} dimColor>{cells.before}</Text>
-              {cells.span}
-              <Text color={color} dimColor>{cells.after}</Text>
-              {cells.empty}
-            </Text>
-          ) : (
-            track([
-              from > 0 ? <Box key="before" width={`${from}%`} height="100%" backgroundColor={faint} /> : null,
-              to > from ? <Box key="fill" width={`${to - from}%`} height="100%" backgroundColor={fill} /> : null,
-              filled > to ? <Box key="after" width={`${filled - to}%`} height="100%" backgroundColor={faint} /> : null,
-              <Box key="rest" flexGrow={1} height="100%" backgroundColor={palette.track} />,
-            ])
-          )}
+          {spanBar(limit.percentUsed, span, CELLS)}
           {cell(PERCENT_CELLS, percent)}
           {cell(DETAIL_CELLS, untilReset(limit.resetsAt, now), true)}
         </Box>
       )
     }
 
+    // A category's colour in the bar and the legend. In single-colour mode the legend takes the category colours, which
+    // stay put, unlike the dialog's, which move as categories come and go. The terminal's dialog colours are the
+    // categories' theme keys, as its /context draws them.
+    const categoryColor = (segment: ContextSegment, index: number) =>
+      colorMode === 'dialog'
+        ? isTerminal
+          ? segment.color
+          : dialogFill(palette, segment, index)
+        : isTerminal && segment.kind === 'free'
+          ? segment.color
+          : categoryFill(palette, segment)
+
+    const categoryBar = (ctx: ContextReading) =>
+      isTerminal ? (
+        <Text>
+          {contextCells(ctx, categoryColor).map(c => (
+            <Text color={c.color} dimColor={c.kind === 'free'}>{CELL_CHAR[c.kind]}</Text>
+          ))}
+        </Text>
+      ) : (
+        // Sized by flexGrow in thousandths of the window: the webview refuses a fractional percentage width and a
+        // flexGrow over 10000, and whole percentages would round small rows away.
+        track(
+          ctx.segments.map((segment, i) => (
+            <Box
+              key={`seg-${i}`}
+              width={0}
+              flexGrow={Math.min(10000, Math.round((segment.tokens / ctx.max) * 1000))}
+              height="100%"
+              backgroundColor={categoryColor(segment, i)}
+            />
+          )),
+        )
+      )
+
     const contextRow = (ctx: ContextReading, labelCells: number) => (
       <Box key="context" flexDirection="row" flexWrap="nowrap" gap={1} alignItems="center">
         {cell(labelCells, 'Context', true)}
-        {isTerminal ? (
-          <Text>
-            {contextCells(ctx).map(c => (
-              <Text color={c.color} dimColor={c.kind === 'free'}>{CELL_CHAR[c.kind]}</Text>
-            ))}
-          </Text>
-        ) : (
-          // Sized by flexGrow in thousandths of the window: the webview refuses a fractional percentage width and a
-          // flexGrow over 10000, and whole percentages would round small rows away.
-          track(
-            ctx.segments.map((segment, i) => (
-              <Box
-                key={`seg-${i}`}
-                width={0}
-                flexGrow={Math.min(10000, Math.round((segment.tokens / ctx.max) * 1000))}
-                height="100%"
-                backgroundColor={segmentFill(palette, segment, i)}
-              />
-            )),
-          )
-        )}
+        {colorMode === 'single' ? spanBar(ctx.percent, contextSpan, CONTEXT_CELLS) : categoryBar(ctx)}
         {cell(PERCENT_CELLS, `${ctx.percent}%`)}
         {cell(DETAIL_CELLS, `${compactTokens(ctx.used)}/${compactTokens(ctx.max)}`, true)}
       </Box>
@@ -1110,8 +1276,8 @@ export const register: Register = on => {
     )
 
     // The /context dialog's legend, largest category first, in exactly `lines` lines: what doesn't fit is cut off, so
-    // the smallest go first. Free space is left out as the dialog leaves it out; each swatch keeps the colour of its
-    // segment in the bar. It starts at the column's left edge, not under the bar, to fit more categories per line.
+    // the smallest go first. Free space is left out as the dialog leaves it out; each swatch is its category's colour
+    // (categoryColor). It starts at the column's left edge, not under the bar, to fit more categories per line.
     // Its lines are packed as tightly as the other rows (ROW_HEIGHT each, the last a full line so its text isn't
     // clipped), so it stays level with the column beside it.
     const categoriesRow = (ctx: ContextReading, lines: number) => {
@@ -1142,7 +1308,7 @@ export const register: Register = on => {
               >
                 {/* A glyph, not a Box: it sits on the text line by itself, where a Box sized in line heights stretched
                     and sat off the text's centre. */}
-                <Text color={isTerminal ? segment.color : segmentFill(palette, segment, index)}>●</Text>
+                <Text color={categoryColor(segment, index)}>●</Text>
                 <Text dimColor>{segment.name}</Text>
                 <Text>{compactTokens(segment.tokens)}</Text>
                 <Text dimColor>{`${((segment.tokens / ctx.max) * 100).toFixed(1)}%`}</Text>

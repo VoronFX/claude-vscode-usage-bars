@@ -13,12 +13,12 @@ The panel is made of sections. You choose which ones appear and where (see [Layo
 | `5h` | Usage of the 5-hour session limit, with the time until it resets. Only what your last prompt in this session used, from its start to its end, is bright. What came before it, and what other sessions used after it ended, is drawn fainter, and so is all of it before your first prompt. |
 | `week` | Usage of the weekly limit, with the time until it resets. The part used before the current 5-hour window is drawn fainter, so the brighter tail is what this window added. |
 | `fable` | Usage of the Fable limit. Shows `—` until Claude Code reports it. |
-| `context` | How full the context window is, split into the same colored categories as `/context`, with the percentage and `used/max` tokens. |
+| `context` | How full the context window is, with the percentage and `used/max` tokens. By default one color, like the limit bars, with only what your last prompt added bright; see [Context bar colors](#context-bar-colors) for per-category colors. |
 | `categories` | The context categories (messages, system tools, memory files, …) with their tokens and share of the window, largest first. |
 | `mcp` | Each MCP server, with a green dot when it's connected and a red dot when it isn't: `(failed)` or `(needs sign-in)` when it couldn't connect, `(disconnected)` when it drops. It updates at each prompt and every 15 seconds. |
 | `caffeine` | What the [cache-caffeine](https://github.com/lperezmo/cache-caffeine) plugin is doing. With the [VoronFX fork](https://github.com/VoronFX/cache-caffeine) it shows the next poke, a pause and the usage line behind it, a cold cache, how long it stays on and a booked wake. Switch it with `/caffeine`: that plugin draws its own row only in the terminal and the desktop app. The original plugin shows only on or off and how long; it reads off until first switched on, or when it isn't installed. |
 
-Limit bars turn Claude orange from 80%. Countdowns update every minute. A spend limit, when your plan has one, gets its own row under the panel.
+Limit bars and the single-color context bar turn Claude orange from 80%. Countdowns update every minute. The faint parts can be turned off with `/usage-bars fade off`, which draws each bar's whole fill bright. A spend limit, when your plan has one, gets its own row under the panel.
 
 ## Layout
 
@@ -40,10 +40,22 @@ Other commands:
 | `/usage-bars layout` | Shows the current layout. |
 | `/usage-bars layout reset` | Goes back to the default layout. |
 | `/usage-bars theme light` | Uses colors made for a light editor theme. `/usage-bars theme dark` switches back (the default). |
+| `/usage-bars context single\|category\|dialog` | How the context bar is colored (see [Context bar colors](#context-bar-colors)). |
+| `/usage-bars fade on\|off` | Whether bars draw the fill outside their bright span faint (on by default). |
 | `/usage-bars refresh` | Re-reads MCP servers, context and usage limits now, without waiting for the next prompt. Servers no longer in the session drop out of the list. |
 | `/usage-bars` or `/usage-bars help` | Shows the syntax, every section and examples. |
 
-The layout and theme are saved and apply to every open session.
+The settings are saved and apply to every open session.
+
+### Context bar colors
+
+| Mode | What the context bar shows |
+|---|---|
+| `single` (default) | One color, as the limit bars, Claude orange from 80%. Only what your last prompt added is bright; what came before it is faint. After a compaction the bright part counts from the compacted size. |
+| `category` | Each category in a fixed color, Messages in VS Code blue. Colors stay put as categories come and go. |
+| `dialog` | Each category colored by its position, as the `/context` dialog in VS Code does. |
+
+The `categories` legend uses the fixed category colors in `single` and `category`, and the dialog's in `dialog`.
 
 ### Light themes
 
@@ -94,14 +106,14 @@ Mods can't detect whether your editor theme is light or dark, so the bars use VS
 - Limits come from the rate-limit data Claude Code already receives with each response.
 - A session only sees the readings from its own requests. All open sessions share their latest reading through the plugin store, so an idle window catches up within 15 seconds when another session spends the plan. A limit missing from a reading keeps its last value until it resets, and a limit whose reset time has passed shows 0%.
 - When the newest reading is over 2 minutes old (every window idle, or the plan used on claude.ai or another machine), one open session asks the usage endpoint that `/usage` reads, with Claude Code's own login. That's at most one request per 2 minutes across all windows, retried after 30 seconds on failure (a window just opened may not have refreshed its login yet) and after 10 minutes if rate-limited. It's skipped without a subscription login.
-- The context categories are estimated locally from the last response. It doesn't send a token-count request on every turn.
+- The context categories are estimated locally from the last response. It doesn't send a token-count request on every turn. They're read again after a compaction and every 15 seconds, so `/compact`, `/clear` and a rewind show without waiting for the next response.
 - MCP status comes from which servers currently have tools. Servers that failed to connect or wait on sign-in are noted as Claude Code connects them at the session's start, then checked every 15 seconds; a server already failing when the mod was installed or reloaded shows from the next session. Servers turned off or with no tools are hidden.
 
 The panel draws with native boxes in graphical surfaces (VS Code, Desktop) and falls back to block-character bars in the terminal.
 
 ### On a phone
 
-VSCRC, a VS Code remote for Android, shows the panel in its app. It asks Claude Code to render the area above the prompt with a `vscrc` prop, and the mod answers with its state as JSON instead of boxes (`RemoteView` in [types/index.d.ts](types/index.d.ts)). The app draws the sections your layout lists in one column.
+VSCRC, a VS Code remote for Android, shows the panel in its app. It asks Claude Code to render the area above the prompt with a `vscrc` prop, and the mod answers with its state as JSON instead of boxes, the context bar's color mode and bright span included (`RemoteView` in [types/index.d.ts](types/index.d.ts)). The app draws the sections your layout lists in one column.
 
 ## Install
 

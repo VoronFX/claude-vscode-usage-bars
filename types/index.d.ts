@@ -23,8 +23,11 @@ export type McpProblem = 'failed' | 'auth'
  */
 export type McpServer = { name: string; tools: number; isConnected: boolean; problem?: McpProblem }
 
-/** One /context category row: `color` is its theme key; deferred rows are dropped since they sit outside the window. */
-export type ContextSegment = { name: string; tokens: number; color: string; kind: 'used' | 'free' | 'buffer' }
+/**
+ * One /context category row: `id` is the engine's category id (`messages`), absent where the engine sends none; `color`
+ * is its theme key. Deferred rows are dropped since they sit outside the window.
+ */
+export type ContextSegment = { id?: string; name: string; tokens: number; color: string; kind: 'used' | 'free' | 'buffer' }
 
 /** Measured against the compaction window `max`, as /context does, so `percent` matches it. */
 export type ContextReading = { segments: ContextSegment[]; used: number; max: number; percent: number }
@@ -42,6 +45,12 @@ export type OrderToken = Section | '|'
 export type Theme = 'dark' | 'light'
 
 /**
+ * How the context bar is coloured: `single` in the limit bars' colour, what the last prompt added bright; `category`
+ * one fixed colour per category; `dialog` by position, as the /context dialog does.
+ */
+export type ContextColors = 'single' | 'category' | 'dialog'
+
+/**
  * One limit as a remote app draws it. `span` is the stretch drawn bright, in percent of the limit; the fill outside it
  * is faint. `resetsIn` is the countdown as of the render. `isMissing`: the layout places it, but no reading has it yet.
  */
@@ -57,14 +66,23 @@ export type RemoteLimit = {
 
 /**
  * The panel's state for VSCRC, sent as JSON when it renders AbovePrompt with `props.vscrc` set. `sections` lists the
- * layout's sections in order, each once. Context segments keep their order: the panel colours them by position.
+ * layout's sections in order, each once. Context segments keep their order: `dialog` colours them by position.
+ * `context.span`, in percent of the window, is the stretch the `single` bar draws bright; absent, all of it is bright.
+ * With fading off no bar carries a span.
  */
 export type RemoteView = {
   vscrc: 'usage-bars'
   v: number
   sections: Section[]
   limits: RemoteLimit[]
-  context: { percent: number; used: number; max: number; segments: Omit<ContextSegment, 'color'>[] } | null
+  contextColors: ContextColors
+  context: {
+    percent: number
+    used: number
+    max: number
+    span?: { from: number; to: number }
+    segments: Omit<ContextSegment, 'color'>[]
+  } | null
   mcp: { name: string; isConnected: boolean; problem?: McpProblem; text: string }[]
   caffeine: { status: string; text: string }
 }
@@ -85,10 +103,16 @@ declare module 'claude-code' {
       /** Servers the session joined or tried to, as /mcp names them (`claude.ai Gmail`), to ask after their status. */
       mcpListed: string[]
       context: ContextReading | null
+      /** Context tokens in use when this session's last prompt started, or since a compaction during it. */
+      contextStart: number | null
       /** The layout as typed; empty is the default layout. */
       order: OrderToken[]
       /** The palette for graphical surfaces; `dark` until set. */
       theme: Theme
+      /** `single` until set. */
+      contextColors: ContextColors
+      /** Whether bars draw the fill outside their span faint; on until set. */
+      fade: boolean
     }
   }
 }
