@@ -446,10 +446,15 @@ const expire = (limit: Limit, at: number): Limit =>
 
 // Use within a window only grows, but the response headers and the usage endpoint round it differently, and another
 // session's reading may be older in substance than its timestamp: a fresh figure a little lower for the same reset
-// would move the bar back. The higher one stands until the window resets.
+// would move the bar back. The higher one stands until the window resets. A limit reset by hand keeps its reset time
+// and drops far below what any rounding or lag explains, so a drop past HOLD_SLACK is taken as it reads.
+const HOLD_SLACK = 5
+const wasResetByHand = (before: Limit, after: Limit) =>
+  sameReset(before.resetsAt, after.resetsAt) && before.percentUsed - after.percentUsed > HOLD_SLACK
+
 const holdHighest = (limit: Limit, previous: readonly Limit[]): Limit => {
   const before = previous.find(l => l.kind === limit.kind)
-  return before && before.percentUsed > limit.percentUsed && sameReset(before.resetsAt, limit.resetsAt)
+  return before && before.percentUsed > limit.percentUsed && sameReset(before.resetsAt, limit.resetsAt) && !wasResetByHand(before, limit)
     ? { ...limit, percentUsed: before.percentUsed }
     : limit
 }
@@ -492,11 +497,14 @@ const nextWindowStart = (saved: WindowStart | null, previous: readonly Limit[], 
   const week = fresh.find(l => l.kind === 'seven_day')
   if (!fiveHour?.resetsAt || !week?.resetsAt) return saved
   if (saved && sameReset(saved.fiveHourResetsAt, fiveHour.resetsAt)) {
+    const savedWeek = { kind: 'seven_day', percentUsed: saved.weekPercent, resetsAt: saved.weekResetsAt }
+    const isSameWeek = sameReset(saved.weekResetsAt, week.resetsAt) && !wasResetByHand(savedWeek, week)
     // A week that reset inside this window was all used inside it.
-    return sameReset(saved.weekResetsAt, week.resetsAt) ? saved : { ...saved, weekResetsAt: week.resetsAt, weekPercent: 0 }
+    return isSameWeek ? saved : { ...saved, weekResetsAt: week.resetsAt, weekPercent: 0 }
   }
   const before = previous.find(l => l.kind === 'seven_day')
-  const weekPercent = before && sameReset(before.resetsAt, week.resetsAt) ? before.percentUsed : week.percentUsed
+  const weekPercent =
+    before && sameReset(before.resetsAt, week.resetsAt) && !wasResetByHand(before, week) ? before.percentUsed : week.percentUsed
   return { fiveHourResetsAt: fiveHour.resetsAt, weekResetsAt: week.resetsAt, weekPercent }
 }
 

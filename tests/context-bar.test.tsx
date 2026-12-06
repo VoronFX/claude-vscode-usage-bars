@@ -175,6 +175,18 @@ test('a lower figure for the same window keeps the higher one, a new window take
   expect(percents()).toEqual([2, 18])
 })
 
+test('a limit reset by hand, keeping its reset time, drops to what it reads', async ($, on) => {
+  const { state } = backend(on, SEED)
+  on('session.measure', (_, e) => ({ changed: (e as { changed: UsageUnit[] }).changed }))
+  await $.session.measure({
+    context: { window: 200000 },
+    rateLimits: [{ kind: 'seven_day', percentUsed: 1, resetsAt: '2030-01-01T00:00:00Z' }],
+    changed: ['rateLimits'],
+  } as never)
+  const saved = state.get('reading') as { limits: { kind: string; percentUsed: number }[] }
+  expect(saved.limits.map(l => `${l.kind} ${l.percentUsed}`)).toEqual(['five_hour 40', 'seven_day 1'])
+})
+
 test('/usage-bars changes and reports the layout', async ($, on) => {
   const { store } = backend(on, SEED)
   const run = async (args: string) => (await $.command.run({ command: 'usage-bars', args } as never)).text ?? ''
@@ -302,6 +314,21 @@ test('a new 5h window starts from the last weekly figure read before it', async 
   // A week that resets inside the window was all used inside it.
   await measure(35, 2, '2030-01-08T00:00:00Z')
   expect(store.get('windowStart')).toEqual({ fiveHourResetsAt: FIVE_HOUR_RESET, weekResetsAt: '2030-01-08T00:00:00Z', weekPercent: 0 })
+})
+
+test('a week reset by hand inside the 5h window was all used inside it', async ($, on) => {
+  const { store } = backend(on, IN_WINDOW)
+  store.set('windowStart', { fiveHourResetsAt: FIVE_HOUR_RESET, weekResetsAt: WEEK_RESET, weekPercent: 18 })
+  on('session.measure', (_, e) => ({ changed: (e as { changed: UsageUnit[] }).changed }))
+  await $.session.measure({
+    context: { window: 200000 },
+    rateLimits: [
+      { kind: 'five_hour', percentUsed: 45, resetsAt: FIVE_HOUR_RESET },
+      { kind: 'seven_day', percentUsed: 1, resetsAt: WEEK_RESET },
+    ],
+    changed: ['rateLimits'],
+  } as never)
+  expect(store.get('windowStart')).toEqual({ fiveHourResetsAt: FIVE_HOUR_RESET, weekResetsAt: WEEK_RESET, weekPercent: 0 })
 })
 
 test('the 5h bar draws what the last prompt added apart from the rest', async ($, on) => {
