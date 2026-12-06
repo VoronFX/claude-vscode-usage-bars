@@ -1,7 +1,8 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, RenderChildren, SessionRateLimit } from 'claude-code'
+import type { EngineInterface, Register, RenderChildren, SessionPromptCache, SessionRateLimit, Timer } from 'claude-code'
 
 import type {
+  CacheReading,
   ContextColors,
   ContextReading,
   ContextSegment,
@@ -28,6 +29,7 @@ const mcp = atom({ plugin: 'usage-bars', key: 'mcp' } as const, [])
 const mcpListed = atom({ plugin: 'usage-bars', key: 'mcpListed' } as const, [])
 const context = atom({ plugin: 'usage-bars', key: 'context' } as const, null)
 const contextStart = atom({ plugin: 'usage-bars', key: 'contextStart' } as const, null)
+const promptCache = atom({ plugin: 'usage-bars', key: 'promptCache' } as const, null)
 const order = atom({ plugin: 'usage-bars', key: 'order' } as const, [])
 const theme = atom({ plugin: 'usage-bars', key: 'theme' } as const, 'dark')
 const contextColors = atom({ plugin: 'usage-bars', key: 'contextColors' } as const, 'single')
@@ -52,9 +54,11 @@ const readContextColors = async ($: EngineInterface): Promise<ContextColors> => 
   return isContextColors(value) ? value : 'single'
 }
 const readFade = async ($: EngineInterface) => (await read($, fade)) !== false
-const SECTIONS: Section[] = ['5h', 'week', 'fable', 'context', 'categories', 'mcp', 'caffeine']
+const SECTIONS: Section[] = ['5h', 'week', 'fable', 'cache', 'context', 'categories', 'mcp', 'caffeine']
 // What an empty `order` draws.
 const DEFAULT_LAYOUT: OrderToken[] = ['5h', 'week', 'mcp', '|', 'context', 'categories', 'categories']
+// A layout saved before spans existed may break their rules (a section written twice apart); it draws the default.
+const layoutOf = (saved: readonly OrderToken[]) => (saved.length > 0 && !layoutProblem(saved) ? saved : DEFAULT_LAYOUT)
 const isSection = (value: unknown): value is Section => SECTIONS.includes(value as Section)
 const isOrderToken = (value: unknown): value is OrderToken => value === '|' || isSection(value)
 const sameList = <T,>(a: readonly T[], b: readonly T[]) => a.length === b.length && a.every((s, i) => s === b[i])
@@ -96,6 +100,8 @@ Sections
   week         weekly limit, with the time until it resets; the part used
                before the current 5h window is drawn fainter
   fable        Fable limit ("—" until Claude Code reports it)
+  cache        what's left of the prompt cache's life, shrinking as it ages;
+               orange when about to expire
   context      context window bar; in single colour only what your last prompt
                added is bright
   categories   context categories, largest first; more rows show more of them
@@ -186,6 +192,7 @@ const runCommand = async ($: EngineInterface, args: string) => {
 
   await update($, order, () => next)
   await $.store.set(ORDER_KEY, next)
+  await armCacheRedraw($)
   return describeSettings({ ...settings, order: next })
 }
 
@@ -534,6 +541,48 @@ const redrawEachMinute = async ($: EngineInterface) => {
     $.ui.invalidate('ui.render')
     return redrawEachMinute($)
   })
+}
+
+// The cache bar is the share of the prompt cache's life still ahead, Claude orange once HIGH_AT percent of it is gone.
+// Before the session's first response nothing is cached, which reads as cold.
+const TTL_MS: Record<CacheReading['ttl'], number> = { '5m': 5 * MINUTE_MS, '1h': 60 * MINUTE_MS }
+const toCacheReading = (cache: SessionPromptCache | undefined): CacheReading | null =>
+  cache ? { ttl: cache.ttl, ...(cache.expiresAt !== undefined ? { expiresAt: cache.expiresAt } : {}) } : null
+
+const cacheLeft = (cache: CacheReading | null, now: number) => {
+  const ms = cache?.expiresAt === undefined ? 0 : Math.max(0, cache.expiresAt - now)
+  return { ms, percent: cache ? Math.min(100, (ms / TTL_MS[cache.ttl]) * 100) : 0 }
+}
+const cacheText = (ms: number) =>
+  ms <= 0 ? 'cold' : ms >= MINUTE_MS ? `${Math.ceil(ms / MINUTE_MS)}m` : `${Math.ceil(ms / 1000)}s`
+
+// The bar shrinks as the cache ages, so while it's warm and in the layout the panel is redrawn at each percent of its
+// life (3s of a 5m cache), and in its last minute at each second the countdown shows, the last one being its expiry.
+const CACHE_STEPS = 100
+const nextCacheRedraw = (ms: number, ttl: CacheReading['ttl']) =>
+  ms <= MINUTE_MS
+    ? (ms % 1000 || 1000) + PAST_BOUNDARY_MS
+    : Math.min(TTL_MS[ttl] / CACHE_STEPS, ms - MINUTE_MS + PAST_BOUNDARY_MS)
+let cacheRedraw: Timer | undefined
+const armCacheRedraw = async ($: EngineInterface) => {
+  cacheRedraw?.cancel()
+  cacheRedraw = undefined
+  const cache = await read($, promptCache)
+  if (!cache || !layoutOf(await read($, order)).includes('cache')) return
+  const { ms } = cacheLeft(cache, await $.clock.now())
+  if (ms <= 0) return
+  cacheRedraw = $.clock.after(nextCacheRedraw(ms, cache.ttl), () => {
+    $.ui.invalidate('ui.render')
+    return armCacheRedraw($)
+  })
+}
+
+const savePromptCache = async ($: EngineInterface, cache: SessionPromptCache | undefined) => {
+  const next = toCacheReading(cache)
+  await update($, promptCache, current =>
+    current?.ttl === next?.ttl && current?.expiresAt === next?.expiresAt ? current : next,
+  )
+  await armCacheRedraw($)
 }
 
 // Claude Code doesn't report every window in every reading (a reading with only `seven_day` hid the 5h bar), so a
@@ -919,13 +968,15 @@ type RemoteViewInput = {
   ctx: ContextReading | null
   contextColors: ContextColors
   contextSpan: Span | undefined
+  cache: CacheReading | null
   servers: readonly McpServer[]
   caffeine: Caffeine
   now: number
 }
 
 // The limits the panel draws: those the layout places, then windows without a section of their own (a spend limit).
-const remoteView = ({ tokens, limits, spanOf, ctx, contextColors, contextSpan, servers, caffeine, now }: RemoteViewInput): RemoteView => {
+const remoteView = (input: RemoteViewInput): RemoteView => {
+  const { tokens, limits, spanOf, ctx, contextColors, contextSpan, cache, servers, caffeine, now } = input
   const sections = [...new Set(tokens.filter(isSection))]
   const placedKinds = ORDER.filter(kind => {
     const section = SECTION_OF_KIND[kind]
@@ -972,7 +1023,13 @@ const remoteView = ({ tokens, limits, spanOf, ctx, contextColors, contextSpan, s
       text: serverText(server),
     })),
     caffeine: { status: caffeine.status, text: caffeineText(caffeine, now) },
+    cache: cache ? remoteCache(cache, now) : null,
   }
+}
+
+const remoteCache = (cache: CacheReading, now: number): NonNullable<RemoteView['cache']> => {
+  const { ms, percent } = cacheLeft(cache, now)
+  return { ...cache, percentLeft: percent, text: cacheText(ms) }
 }
 
 export const register: Register = on => {
@@ -990,10 +1047,11 @@ export const register: Register = on => {
     await restorePromptMarks($)
     // Before this session's first response the engine's figures may be old, so they stand in only when nothing else
     // is known, dated 0 so that the refresh replaces them.
-    const { rateLimits } = await $.session.usage()
+    const { rateLimits, promptCache: cache } = await $.session.usage()
     if (rateLimits.length > 0 && !(await read($, reading))) {
       await saveReading($, { limits: toLimits(rateLimits), at: 0 })
     }
+    await savePromptCache($, cache)
     // Context too: a compaction, /clear or a rewind changes it with no response to measure.
     $.clock.every(SYNC_MS, async () => {
       await syncFromStore($)
@@ -1015,6 +1073,7 @@ export const register: Register = on => {
     if (e.changed.includes('rateLimits') && e.rateLimits.length > 0) {
       await saveReading($, { limits: toLimits(e.rateLimits), at: await $.clock.now() })
     }
+    if (e.changed.includes('promptCache')) await savePromptCache($, e.promptCache)
 
     const result = await next(e)
     if (e.changed.includes('context')) await refreshContext($)
@@ -1106,19 +1165,18 @@ export const register: Register = on => {
     if (!isRemote && (e.props.hasSurvey || (!current && servers.length === 0 && !ctx))) {
       return next(e)
     }
-    const savedOrder = await read($, order)
-    // A layout saved before spans existed may break their rules (a section written twice apart); draw the default.
-    const tokens: OrderToken[] = savedOrder.length > 0 && !layoutProblem(savedOrder) ? savedOrder : DEFAULT_LAYOUT
+    const tokens = layoutOf(await read($, order))
 
     const now = await $.clock.now()
     const caffeine = await readCaffeine($)
     const isFading = await readFade($)
     const colorMode = await readContextColors($)
+    const cache = await read($, promptCache)
     const { limits, spanOf } = await limitsNow($, current, now, isFading)
     const contextSpan = ctx && isFading && colorMode === 'single' ? contextPromptSpan(ctx, await read($, contextStart)) : undefined
     const { Box, Text } = $.ui.resolve(e)
     if (isRemote) {
-      const view = remoteView({ tokens, limits, spanOf, ctx, contextColors: colorMode, contextSpan, servers, caffeine, now })
+      const view = remoteView({ tokens, limits, spanOf, ctx, contextColors: colorMode, contextSpan, cache, servers, caffeine, now })
       return <Text>{JSON.stringify(view)}</Text>
     }
 
@@ -1154,9 +1212,11 @@ export const register: Register = on => {
 
     // `span`: the stretch drawn bright (the current 5h window for the week, the last prompt for the 5h window and the
     // context); the fill before and after it is drawn faint. Without one the whole fill is bright.
-    const spanBar = (percentUsed: number, span: Span | undefined, terminalCells: number) => {
+    // `urgency` decides the colour, Claude orange from HIGH_AT: how much is used, or for the cache how much of its life
+    // is gone.
+    const spanBar = (percentUsed: number, span: Span | undefined, terminalCells: number, urgency = percentUsed) => {
       if (isTerminal) {
-        const color = colorFor(percentUsed)
+        const color = colorFor(urgency)
         const cells = bar(percentUsed, span, terminalCells)
         return (
           <Text color={color}>
@@ -1170,7 +1230,7 @@ export const register: Register = on => {
       const filled = Math.max(0, Math.min(100, Math.round(percentUsed)))
       const from = span ? Math.max(0, Math.min(filled, Math.round(span.from))) : 0
       const to = span ? Math.max(from, Math.min(filled, Math.round(span.to))) : filled
-      const fill = filled >= HIGH_AT ? palette.fillHigh : palette.fill
+      const fill = Math.round(urgency) >= HIGH_AT ? palette.fillHigh : palette.fill
       const faint = `${fill}${FAINT_ALPHA}`
       return track([
         from > 0 ? <Box key="before" width={`${from}%`} height="100%" backgroundColor={faint} /> : null,
@@ -1247,6 +1307,18 @@ export const register: Register = on => {
         {cell(DETAIL_CELLS, `${compactTokens(ctx.used)}/${compactTokens(ctx.max)}`, true)}
       </Box>
     )
+
+    const cacheRow = (labelCells: number) => {
+      const { ms, percent } = cacheLeft(cache, now)
+      return (
+        <Box key="cache" flexDirection="row" flexWrap="nowrap" gap={1} alignItems="center">
+          {cell(labelCells, 'Cache', true)}
+          {spanBar(percent, undefined, CELLS, 100 - percent)}
+          {cell(PERCENT_CELLS, cacheText(ms), ms <= 0)}
+          {cell(DETAIL_CELLS, cache ? `of ${cache.ttl}` : '', true)}
+        </Box>
+      )
+    }
 
     const caffeineRow = (state: Caffeine, labelCells: number) => {
       const isOff = state.status === 'off'
@@ -1334,6 +1406,8 @@ export const register: Register = on => {
           return limitBlock('seven_day')
         case 'fable':
           return limitBlock(FABLE_KIND)
+        case 'cache':
+          return { label: 'Cache', draw: cells => cacheRow(cells) }
         case 'context':
           return ctx ? { label: 'Context', draw: cells => contextRow(ctx, cells) } : null
         case 'categories':

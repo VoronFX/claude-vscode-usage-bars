@@ -192,11 +192,11 @@ test('/usage-bars changes and reports the layout', async ($, on) => {
   const run = async (args: string) => (await $.command.run({ command: 'usage-bars', args } as never)).text ?? ''
 
   expect(await run('layout')).toBe(
-    'Layout: 5h week mcp | context categories categories (default). Not shown: fable, caffeine. Theme: dark. Context bar: single. Fading: on. Run "/usage-bars help" for how to change it.',
+    'Layout: 5h week mcp | context categories categories (default). Not shown: fable, cache, caffeine. Theme: dark. Context bar: single. Fading: on. Run "/usage-bars help" for how to change it.',
   )
 
   expect(await run('layout week 5h|context categories categories | mcp')).toBe(
-    'Layout: week 5h | context categories categories | mcp. Not shown: fable, caffeine. Theme: dark. Context bar: single. Fading: on. Run "/usage-bars help" for how to change it.',
+    'Layout: week 5h | context categories categories | mcp. Not shown: fable, cache, caffeine. Theme: dark. Context bar: single. Fading: on. Run "/usage-bars help" for how to change it.',
   )
   expect(store.get('order')).toEqual(['week', '5h', '|', 'context', 'categories', 'categories', '|', 'mcp'])
   expect(await run('layout reset')).toContain('(default).')
@@ -685,6 +685,7 @@ test('a VSCRC render answers with the panel state as JSON', async ($, on) => {
   expect([view.contextColors, view.context.span]).toEqual(['single', { from: 0, to: 0 }])
   expect(view.mcp).toEqual([{ name: 'cw', isConnected: true, text: 'cw' }])
   expect(view.caffeine).toEqual({ status: 'off', text: 'off' })
+  expect(view.cache).toBe(null)
   await ui.unmount()
 })
 
@@ -790,3 +791,76 @@ test('a compaction refreshes the context and moves the prompt’s start down to 
   expect(state.get('contextStart')).toBe(25000)
   expect((store.get('promptMarks') as Record<string, { contextStart: number }>)['session-1']?.contextStart).toBe(25000)
 })
+
+const cacheBar = async (ui: Awaited<ReturnType<typeof mount>>) => {
+  const fill = await ui.find({ key: 'fill' })
+  return [fill?.props.width, fill?.props.backgroundColor]
+}
+
+test('the cache bar shows what is left of the cache’s life', async ($, on) => {
+  backend(on, { ...SEED, order: ['cache'], promptCache: { expiresAt: 150_000, ttl: '5m' } })
+  const ui = await mount($, 'vscode')
+  expect(await cacheBar(ui)).toEqual(['50%', '#0e70c0'])
+  for (const text of ['Cache', '3m', 'of 5m']) {
+    expect((await ui.find({ type: 'Text', text }))?.text).toBe(text)
+  }
+  await ui.unmount()
+})
+
+test('the cache bar turns orange when the cache is about to expire', async ($, on) => {
+  backend(on, { ...SEED, order: ['cache'], promptCache: { expiresAt: 30_000, ttl: '5m' } })
+  const ui = await mount($, 'vscode')
+  expect(await cacheBar(ui)).toEqual(['10%', '#d97757'])
+  expect((await ui.find({ type: 'Text', text: '30s' }))?.text).toBe('30s')
+  await ui.unmount()
+})
+
+for (const promptCache of [null, { ttl: '1h' }, { expiresAt: -1, ttl: '1h' }]) {
+  test(`the cache bar is empty and reads "cold" for ${JSON.stringify(promptCache)}`, async ($, on) => {
+    backend(on, { ...SEED, order: ['cache'], promptCache })
+    const ui = await mount($, 'terminal')
+    expect((await ui.find({ type: 'Text', text: 'cold' }))?.text).toBe('cold')
+    expect((await ui.findAll({ type: 'Text' })).some(t => t.text?.includes('█'))).toBe(false)
+    await ui.unmount()
+  })
+}
+
+test('a measured prompt cache is kept for the cache bar', async ($, on) => {
+  const { state } = backend(on, { ...SEED, order: ['cache'] })
+  on('session.measure', (_, e) => ({ changed: (e as { changed: UsageUnit[] }).changed }))
+  on('clock.after', () => ({ deny: 'no redraws in tests' }))
+  await $.session.measure({
+    context: { window: 200000 },
+    rateLimits: [],
+    promptCache: { isWarm: true, expiresAt: 3_600_000, ttl: '1h' },
+    changed: ['promptCache'],
+  } as never)
+  expect(state.get('promptCache')).toEqual({ expiresAt: 3_600_000, ttl: '1h' })
+})
+
+// 3s steps of a 5m cache; the step that would cross into the last minute stops at it; then each second the countdown
+// shows, the last one at the expiry.
+for (const [layout, expiresAt, expected] of [
+  [['cache'], 300_000, [3000]],
+  [['cache'], 61_000, [1050]],
+  [['cache'], 30_400, [450]],
+  [['cache'], 30_000, [1050]],
+  [['5h'], 300_000, []],
+] as const) {
+  test(`a warm cache with ${expiresAt}ms left redraws the panel after ${expected[0] ?? 'never'} with layout ${layout}`, async ($, on) => {
+    backend(on, { ...SEED, order: layout })
+    const delays: number[] = []
+    on('session.measure', (_, e) => ({ changed: (e as { changed: UsageUnit[] }).changed }))
+    on('clock.after', (_, e) => {
+      delays.push((e as { ms: number }).ms)
+      return { deny: 'recorded only' }
+    })
+    await $.session.measure({
+      context: { window: 200000 },
+      rateLimits: [],
+      promptCache: { isWarm: true, expiresAt, ttl: '5m' },
+      changed: ['promptCache'],
+    } as never)
+    expect(delays).toEqual([...expected])
+  })
+}

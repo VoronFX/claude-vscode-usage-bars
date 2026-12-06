@@ -32,8 +32,14 @@ export type ContextSegment = { id?: string; name: string; tokens: number; color:
 /** Measured against the compaction window `max`, as /context does, so `percent` matches it. */
 export type ContextReading = { segments: ContextSegment[]; used: number; max: number; percent: number }
 
+/**
+ * The session's prompt cache: when it expires unless a request reads it first (`$.clock.now()`'s milliseconds),
+ * absent while nothing is cached, and how long it lives after a request.
+ */
+export type CacheReading = { expiresAt?: number; ttl: '5m' | '1h' }
+
 /** What `/usage-bars layout` places. */
-export type Section = '5h' | 'week' | 'fable' | 'context' | 'categories' | 'mcp' | 'caffeine'
+export type Section = '5h' | 'week' | 'fable' | 'cache' | 'context' | 'categories' | 'mcp' | 'caffeine'
 
 /**
  * One word of a stored layout: a section, or `|` to start the next column (typed as `c` or `|`). A section repeated
@@ -85,6 +91,8 @@ export type RemoteView = {
   } | null
   mcp: { name: string; isConnected: boolean; problem?: McpProblem; text: string }[]
   caffeine: { status: string; text: string }
+  /** `percentLeft` of the cache's life and `text`, the time left or `cold`, as of the render; null before a reading. */
+  cache: { ttl: '5m' | '1h'; expiresAt?: number; percentLeft: number; text: string } | null
 }
 
 declare module 'claude-code' {
@@ -105,6 +113,8 @@ declare module 'claude-code' {
       context: ContextReading | null
       /** Context tokens in use when this session's last prompt started, or since a compaction during it. */
       contextStart: number | null
+      /** Null until the session reports its prompt cache. */
+      promptCache: CacheReading | null
       /** The layout as typed; empty is the default layout. */
       order: OrderToken[]
       /** The palette for graphical surfaces; `dark` until set. */
