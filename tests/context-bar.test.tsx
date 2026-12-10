@@ -512,8 +512,21 @@ for (const [brew, expected] of [
   })
 }
 
-const VIEW = { status: 'off', until: 0, pokeAt: 0, warmUntil: 0, paused: '', resumesAt: 0, pokes: 0, wakeAt: 0 }
+const VIEW = {
+  status: 'off',
+  until: 0,
+  pokeAt: 0,
+  warmUntil: 0,
+  paused: '',
+  resumesAt: 0,
+  pokes: 0,
+  pokedAt: 0,
+  pokedBy: '',
+  wakeAt: 0,
+}
 for (const [view, expected] of [
+  [{ ...VIEW, status: 'poke', pokeAt: 40 * 60_000, pokedAt: -8 * 60_000, pokedBy: 'fork' }, 'on · poke in 40m · forked 8m ago'],
+  [{ ...VIEW, status: 'poke', pokeAt: 40 * 60_000, pokedAt: -75 * 60_000, pokedBy: 'turn' }, 'on · poke in 40m · poked 1h 15m ago'],
   [{ ...VIEW, status: 'poke', pokeAt: 40 * 60_000 }, 'on · poke in 40m'],
   [{ ...VIEW, status: 'poke', pokeAt: 40 * 60_000, until: 90 * 60_000 }, 'on · poke in 40m · 1h 30m left'],
   [{ ...VIEW, status: 'paused', paused: '5h limit 93%' }, 'paused · 5h limit 93%'],
@@ -812,6 +825,23 @@ test('the cache bar turns orange when the cache is about to expire', async ($, o
   const ui = await mount($, 'vscode')
   expect(await cacheBar(ui)).toEqual(['10%', '#d97757'])
   expect((await ui.find({ type: 'Text', text: '30s' }))?.text).toBe('30s')
+  await ui.unmount()
+})
+
+test("the cache bar counts down to cache-caffeine's fork pokes, which Claude Code's figure misses", async ($, on) => {
+  const view = { ...VIEW, status: 'poke', pokeAt: 40 * 60_000, warmUntil: 150_000 }
+  backend(on, { ...SEED, order: ['cache'], promptCache: { expiresAt: -1, ttl: '5m' }, view })
+  const ui = await mount($, 'vscode')
+  expect(await cacheBar(ui)).toEqual(['50%', '#0e70c0'])
+  expect((await ui.find({ type: 'Text', text: '3m' }))?.text).toBe('3m')
+  await ui.unmount()
+})
+
+test('the cache bar keeps Claude Code’s figure when it is the later one, or caffeine is off', async ($, on) => {
+  const view = { ...VIEW, status: 'off', warmUntil: 150_000 }
+  backend(on, { ...SEED, order: ['cache'], promptCache: { expiresAt: 30_000, ttl: '5m' }, view })
+  const ui = await mount($, 'vscode')
+  expect(await cacheBar(ui)).toEqual(['10%', '#d97757'])
   await ui.unmount()
 })
 

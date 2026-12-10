@@ -444,8 +444,27 @@ const FAINT_ALPHA = '80'
 // and the shape is checked instead. The VoronFX fork publishes `view`, what it is doing; the original only `brew`,
 // written once it's switched, so no value (a new session, or the plugin not installed) reads as off.
 type CaffeineStatus = 'off' | 'on' | 'waiting' | 'warm' | 'poke' | 'paused' | 'cold'
-type Caffeine = { status: CaffeineStatus; until: number; pokeAt: number; paused: string; wakeAt: number }
-const CAFFEINE_OFF: Caffeine = { status: 'off', until: 0, pokeAt: 0, paused: '', wakeAt: 0 }
+// `warmUntil` counts the fork's pokes, which Claude Code's own cache figure does not see; `pokedAt` is its last poke.
+type Caffeine = {
+  status: CaffeineStatus
+  until: number
+  pokeAt: number
+  paused: string
+  wakeAt: number
+  warmUntil: number
+  pokedAt: number
+  isForked: boolean
+}
+const CAFFEINE_OFF: Caffeine = {
+  status: 'off',
+  until: 0,
+  pokeAt: 0,
+  paused: '',
+  wakeAt: 0,
+  warmUntil: 0,
+  pokedAt: 0,
+  isForked: false,
+}
 const CAFFEINE_VIEW = { plugin: 'cache-caffeine', key: 'view' }
 const CAFFEINE_BREW = { plugin: 'cache-caffeine', key: 'brew' }
 const CAFFEINE_STATUSES: CaffeineStatus[] = ['off', 'waiting', 'warm', 'poke', 'paused', 'cold']
@@ -461,6 +480,9 @@ const readCaffeine = async ($: EngineInterface): Promise<Caffeine> => {
       pokeAt: numberOr0(view.pokeAt),
       paused: typeof view.paused === 'string' ? view.paused : '',
       wakeAt: numberOr0(view.wakeAt),
+      warmUntil: numberOr0(view.warmUntil),
+      pokedAt: numberOr0(view.pokedAt),
+      isForked: view.pokedBy === 'fork',
     }
   }
   const brew = ((await $.state.get(CAFFEINE_BREW as never).catch(() => ({}))) as { value?: Loose }).value
@@ -483,7 +505,16 @@ const caffeineText = (state: Caffeine, now: number) => {
   }
   const left = state.status !== 'off' && state.until > now ? `${inSpan(state.until)} left` : ''
   const wake = state.wakeAt > now ? `wake in ${inSpan(state.wakeAt)}` : ''
-  return [head[state.status], left, wake].filter(Boolean).join(' · ')
+  const poked =
+    state.status !== 'off' && state.pokedAt && state.pokedAt <= now
+      ? `${state.isForked ? 'forked' : 'poked'} ${agoText(now - state.pokedAt)} ago`
+      : ''
+  return [head[state.status], poked, left, wake].filter(Boolean).join(' · ')
+}
+
+const agoText = (ms: number) => {
+  const minutes = Math.floor(ms / 60_000)
+  return minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`
 }
 
 const caffeineColor = (status: CaffeineStatus) =>
@@ -553,6 +584,13 @@ const cacheLeft = (cache: CacheReading | null, now: number) => {
   const ms = cache?.expiresAt === undefined ? 0 : Math.max(0, cache.expiresAt - now)
   return { ms, percent: cache ? Math.min(100, (ms / TTL_MS[cache.ttl]) * 100) : 0 }
 }
+// cache-caffeine's fork pokes read the cache outside the main thread, so Claude Code's figure misses them; the later
+// of the two is when the cache runs out.
+const withCaffeine = (cache: CacheReading | null, caffeine: Caffeine): CacheReading | null =>
+  cache && caffeine.status !== 'off' && caffeine.warmUntil > (cache.expiresAt ?? 0)
+    ? { ...cache, expiresAt: caffeine.warmUntil }
+    : cache
+
 const cacheText = (ms: number) =>
   ms <= 0 ? 'cold' : ms >= MINUTE_MS ? `${Math.ceil(ms / MINUTE_MS)}m` : `${Math.ceil(ms / 1000)}s`
 
@@ -564,10 +602,13 @@ const nextCacheRedraw = (ms: number, ttl: CacheReading['ttl']) =>
     ? (ms % 1000 || 1000) + PAST_BOUNDARY_MS
     : Math.min(TTL_MS[ttl] / CACHE_STEPS, ms - MINUTE_MS + PAST_BOUNDARY_MS)
 let cacheRedraw: Timer | undefined
+// the expiry the redraws were last armed for, so a render that finds caffeine moved it arms them again
+let armedFor: number | undefined
 const armCacheRedraw = async ($: EngineInterface) => {
   cacheRedraw?.cancel()
   cacheRedraw = undefined
-  const cache = await read($, promptCache)
+  const cache = withCaffeine(await read($, promptCache), await readCaffeine($))
+  armedFor = cache?.expiresAt
   if (!cache || !layoutOf(await read($, order)).includes('cache')) return
   const { ms } = cacheLeft(cache, await $.clock.now())
   if (ms <= 0) return
@@ -1171,7 +1212,8 @@ export const register: Register = on => {
     const caffeine = await readCaffeine($)
     const isFading = await readFade($)
     const colorMode = await readContextColors($)
-    const cache = await read($, promptCache)
+    const cache = withCaffeine(await read($, promptCache), caffeine)
+    if (cache?.expiresAt !== armedFor) void armCacheRedraw($)
     const { limits, spanOf } = await limitsNow($, current, now, isFading)
     const contextSpan = ctx && isFading && colorMode === 'single' ? contextPromptSpan(ctx, await read($, contextStart)) : undefined
     const { Box, Text } = $.ui.resolve(e)
